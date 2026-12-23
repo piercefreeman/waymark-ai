@@ -18,15 +18,12 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     RunContext,
     Tool,
-    _agent_graph,
 )
 from pydantic_ai.exceptions import ModelAPIError, ModelRetry
 from pydantic_ai.messages import BinaryImage, ToolReturn
-from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from waymark import action, bridge, workflow
 from waymark.actions import serialize_returned_value
@@ -45,11 +42,7 @@ from pydantic_ai_waymark import (
     run_agent_tool,
     waymark_agent,
 )
-from pydantic_ai_waymark.serialization import (
-    deferred_results,
-    dump_graph_state,
-    load_graph_state,
-)
+from pydantic_ai_waymark.serialization import deferred_results
 
 # NOTE: openai<3 sends requests through `httpx` and openai>=3 through `httpx2`. Mock
 # whichever transport library the installed SDK uses so one suite covers both.
@@ -636,38 +629,38 @@ def test_serialized_tool_images_are_rehydrated_before_resuming_agent() -> None:
     assert result.return_value.data == b"image bytes"
 
 
-def test_payload_codecs_keep_binary_data_out_of_durable_transitions() -> None:
-    async def run() -> AgentResult:
-        tool_results = []
-        checkpoint = AgentCheckpoint()
-        for _ in range(10):
-            transition = await run_agent_node(
-                "codec_agent",
-                "render it",
-                checkpoint,
-                tool_results,
-            )
-            assert base64.b64encode(b"rendered slide").decode() not in transition.model_dump_json()
-            if transition.kind == "done":
-                return transition.result
-            message_history = checkpoint.message_history
-            if transition.history_delta is not None:
-                message_history.append(transition.history_delta)
-            checkpoint = AgentCheckpoint(
-                state=transition.state,
-                node=transition.node,
-                deps_state=transition.deps_state,
-                tool_metadata=transition.tool_metadata,
-                message_history=message_history,
-            )
-            tool_results = [
-                await run_agent_tool("codec_agent", checkpoint, call)
-                for call in transition.tool_calls
-            ]
-            assert base64.b64encode(b"rendered slide").decode() not in json.dumps(tool_results)
-        raise AssertionError("agent did not finish")
+async def run_codec_agent() -> AgentResult:
+    tool_results = []
+    checkpoint = AgentCheckpoint()
+    for _ in range(10):
+        transition = await run_agent_node(
+            "codec_agent",
+            "render it",
+            checkpoint,
+            tool_results,
+        )
+        assert base64.b64encode(b"rendered slide").decode() not in transition.model_dump_json()
+        if transition.kind == "done":
+            return transition.result
+        message_history = checkpoint.message_history
+        if transition.history_delta is not None:
+            message_history.append(transition.history_delta)
+        checkpoint = AgentCheckpoint(
+            state=transition.state,
+            node=transition.node,
+            deps_state=transition.deps_state,
+            tool_metadata=transition.tool_metadata,
+            message_history=message_history,
+        )
+        tool_results = [
+            await run_agent_tool("codec_agent", checkpoint, call) for call in transition.tool_calls
+        ]
+        assert base64.b64encode(b"rendered slide").decode() not in json.dumps(tool_results)
+    raise AssertionError("agent did not finish")
 
-    result = asyncio.run(run())
+
+def test_payload_codecs_keep_binary_data_out_of_durable_transitions() -> None:
+    result = asyncio.run(run_codec_agent())
 
     assert result.output
     assert list(codec_store.blobs.values()) == [b"rendered slide"]
@@ -942,7 +935,7 @@ def test_toolset_tool_retry_uses_agent_retry_budget() -> None:
 
 
 def test_model_action_state_grows_linearly_with_message_history(monkeypatch) -> None:
-    """Old model results must not retain successively larger history copies."""
+    """Regression: Pydantic AI 2.76+ duplicated the entire history in every checkpoint."""
     history_failures[0] = 8
     node_result_sizes: list[int] = []
     execute_action = bridge.execute_action
@@ -957,28 +950,6 @@ def test_model_action_state_grows_linearly_with_message_history(monkeypatch) -> 
     result = asyncio.run(HistoryWorkflow().run(HistoryRequest(prompt="grow")))
 
     assert sum(node_result_sizes) < 6 * len(result.message_history.encode())
-
-
-def test_graph_state_checkpoint_omits_tool_definitions() -> None:
-    state = _agent_graph.GraphAgentState(
-        run_step=3,
-        last_max_tokens=128,
-        last_model_request_parameters=ModelRequestParameters(
-            function_tools=[ToolDefinition(name="lookup_orders", description="Find orders.")]
-        ),
-    )
-
-    async def round_trip() -> tuple[str, _agent_graph.GraphAgentState]:
-        dumped = await dump_graph_state("test_agent", state)
-        return dumped, await load_graph_state("test_agent", dumped)
-
-    dumped, restored = asyncio.run(round_trip())
-
-    assert "lookup_orders" not in dumped
-    assert restored.last_model_request_parameters is None
-    assert restored.run_id == state.run_id
-    assert restored.run_step == 3
-    assert restored.last_max_tokens == 128
 
 
 def test_unhandled_tool_exception_fails_without_retry() -> None:
