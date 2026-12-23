@@ -18,8 +18,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import DeferredToolResult, DeferredToolResults
 
-from .registry import registered_codecs
-from .types import (
+from pydantic_ai_waymark.registry import registered_codecs
+from pydantic_ai_waymark.types import (
     AgentNodePayload,
     CallToolsNodePayload,
     DeferredToolResultsPayload,
@@ -154,15 +154,16 @@ async def dump_graph_state(
     agent_name: str,
     state: _agent_graph.GraphAgentState,
 ) -> str:
-    return await _dump_json(
-        agent_name,
-        # NOTE: History is stored as checkpoint chunks. The request parameters repeat every
-        # tool definition, nothing reads them back, and each model request sets them anew.
-        GraphStatePayload(
-            value=replace(state, message_history=[], last_model_request_parameters=None)
-        ),
-        state_adapter,
-    )
+    # History lives in checkpoint chunks. Each request rebuilds the tool definitions.
+    checkpoint = replace(state, message_history=[], last_model_request_parameters=None)
+    appended = getattr(state, "appended_messages", None)
+    if appended is not None and appended.messages:
+        # A capability can trim the active history. Keep messages only the record still has.
+        history_ids = {id(message) for message in state.message_history}
+        checkpoint.appended_messages = replace(
+            appended, messages=[m for m in appended.messages if id(m) not in history_ids]
+        )
+    return await _dump_json(agent_name, GraphStatePayload(value=checkpoint), state_adapter)
 
 
 async def load_graph_state(agent_name: str, value: str) -> _agent_graph.GraphAgentState:
@@ -271,11 +272,22 @@ def bind_node_to_history(
 
 
 async def dump_deps_state(agent_name: str, agent_run: RegisteredAgentRun) -> DepsState:
+    state = agent_run.ctx.state
+    appended = getattr(state, "appended_messages", None)
+    refs: Literal["history"] | list[int | None] | None = None
+    if appended is not None and appended.messages:
+        history = state.message_history
+        positions = {id(message): i for i, message in enumerate(history)}
+        refs = [positions.get(id(message)) for message in appended.messages]
+        # Avoid persisting a growing list of indices when both histories match.
+        if len(refs) == len(history) and all(i == ref for i, ref in enumerate(refs)):
+            refs = "history"
     deps = agent_run.ctx.deps
     tool_manager = deps.tool_manager
     tool_context = tool_manager.ctx
     return DepsState(
         new_message_index=deps.new_message_index,
+        appended_message_refs=refs,
         resumed_request=(
             await dump_message(agent_name, deps.resumed_request)
             if deps.resumed_request is not None
@@ -298,6 +310,22 @@ async def restore_deps_state(
     agent_run: RegisteredAgentRun,
     value: DepsState,
 ) -> None:
+    state = agent_run.ctx.state
+    refs = value.appended_message_refs if hasattr(state, "appended_messages") else None
+    if refs == "history":
+        # Pydantic AI updates the lists independently and matches their messages by identity.
+        state.appended_messages.messages = state.message_history.copy()
+    elif refs is not None:
+        retained = state.appended_messages.messages or []
+        history = state.message_history
+        if refs.count(None) != len(retained) or any(
+            i is not None and not 0 <= i < len(history) for i in refs
+        ):
+            raise ValueError("invalid appended message references in checkpoint")
+        remaining = iter(retained)
+        state.appended_messages.messages = [
+            next(remaining) if i is None else history[i] for i in refs
+        ]
     deps = agent_run.ctx.deps
     deps.new_message_index = value.new_message_index
     serialized_request = value.resumed_request

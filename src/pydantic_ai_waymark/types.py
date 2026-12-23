@@ -5,7 +5,7 @@ from typing import Any, Concatenate, Literal, TypeAlias, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic_ai import ModelMessagesTypeAdapter, _agent_graph
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.messages import ModelMessage, UserContent
+from pydantic_ai.messages import ModelMessage, ToolPartKind, UserContent
 from pydantic_ai.run import AgentRun
 from pydantic_ai.tools import DeferredToolResult
 from pydantic_core import ErrorDetails
@@ -75,7 +75,8 @@ class SerializedToolCall(WireModel):
     tool_name: str
     args: str | dict[str, JsonValue] | None
     tool_call_id: str
-    tool_kind: Literal["tool-search", "capability-load"] | None
+    tool_kind: ToolPartKind | None
+    ui_visibility: Literal["public", "redacted", "private"] | None = None
     id: str | None
     provider_name: str | None
     provider_details: dict[str, JsonValue] | None
@@ -112,6 +113,7 @@ AgentNodePayload: TypeAlias = ModelRequestNodePayload | CallToolsNodePayload
 
 class DepsState(WireModel):
     new_message_index: int
+    appended_message_refs: Literal["history"] | list[int | None] | None = None
     resumed_request: str | None
     resumed_request_index: int | None
     model_id: str | None
